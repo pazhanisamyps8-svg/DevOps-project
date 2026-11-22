@@ -1,0 +1,92 @@
+
+---
+- name: VAPT Linux hardening and package installation
+  hosts: all
+  remote_user: root
+  become: yes
+  gather_facts: yes
+
+  tasks:
+
+    # Remove Bluetooth and FTP packages
+    - name: Remove Bluetooth and FTP packages
+      ansible.builtin.dnf:
+        name:
+          - bluez
+          - vsftpd
+        state: absent
+
+    # Check Cron installation
+    - name: Check whether cronie is installed
+      ansible.builtin.command: rpm -q cronie
+      register: cron_check
+      changed_when: false
+      failed_when: false
+
+    # Configure Cron permissions
+    - name: Configure cron permissions if installed
+      block:
+
+        - name: Set ownership and permissions on /etc/crontab
+          ansible.builtin.file:
+            path: /etc/crontab
+            owner: root
+            group: root
+            mode: '0600'
+            state: file
+
+        - name: Set ownership and permissions on cron directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            owner: root
+            group: root
+            mode: '0700'
+            state: directory
+          loop:
+            - /etc/cron.hourly
+            - /etc/cron.daily
+            - /etc/cron.weekly
+            - /etc/cron.monthly
+            - /etc/cron.d
+
+      when: cron_check.rc == 0
+
+    - name: Display message if Cron is not installed
+      ansible.builtin.debug:
+        msg: "cronie is not installed. Skipping cron permissions configuration."
+      when: cron_check.rc != 0
+
+    # Check NFS mount
+    - name: Verify NFS mount /vapt/share
+      ansible.builtin.command: mountpoint -q /vapt/share
+      register: nfs_check
+      changed_when: false
+      failed_when: false
+
+    - name: Stop if NFS is not mounted
+      ansible.builtin.fail:
+        msg: "/vapt/share is not mounted. Mount the NFS share before running this playbook."
+      when: nfs_check.rc != 0
+
+    # Install RPM packages from NFS
+    - name: Install kernel and QEMU Guest Agent packages from NFS
+      ansible.builtin.dnf:
+        name:
+          - /vapt/share/qemu-guest-agent-7.2.0-43.el9.x86_64.rpm
+          - /vapt/share/kernel-uek-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-core-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-modules-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-modules-desktop-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-modules-extra-netfilter-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-modules-usb-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /vapt/share/kernel-uek-modules-wireless-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+        state: present
+        disable_gpg_check: true
+
+    # Enable QEMU Guest Agent
+    - name: Enable and start QEMU Guest Agent
+      ansible.builtin.service:
+        name: qemu-guest-agent
+        state: started
+        enabled: true
+
