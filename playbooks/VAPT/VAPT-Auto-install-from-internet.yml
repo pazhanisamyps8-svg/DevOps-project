@@ -1,0 +1,134 @@
+
+---
+- name: Linux system hardening and kernel package installation
+  hosts: all
+  remote_user: root
+  become: yes
+  gather_facts: yes
+
+  tasks:
+
+    # --------------------------------------------------
+    # Remove unnecessary packages
+    # --------------------------------------------------
+
+    - name: Remove Bluetooth and FTP packages
+      ansible.builtin.dnf:
+        name:
+          - bluez
+          - vsftpd
+        state: absent
+
+    # --------------------------------------------------
+    # Check Cron installation
+    # --------------------------------------------------
+
+    - name: Check whether cronie is installed
+      ansible.builtin.command: rpm -q cronie
+      register: cron_check
+      changed_when: false
+      failed_when: false
+
+    # --------------------------------------------------
+    # Configure Cron permissions if installed
+    # --------------------------------------------------
+
+    - name: Configure cron security permissions
+      block:
+
+        - name: Set ownership and permissions on /etc/crontab
+          ansible.builtin.file:
+            path: /etc/crontab
+            owner: root
+            group: root
+            mode: '0600'
+            state: file
+
+        - name: Set ownership and permissions on cron directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            owner: root
+            group: root
+            mode: '0700'
+            state: directory
+          loop:
+            - /etc/cron.hourly
+            - /etc/cron.daily
+            - /etc/cron.weekly
+            - /etc/cron.monthly
+            - /etc/cron.d
+
+      when: cron_check.rc == 0
+
+    - name: Display message if Cron is not installed
+      ansible.builtin.debug:
+        msg: "cronie is not installed. Skipping Cron permission configuration."
+      when: cron_check.rc != 0
+
+    # --------------------------------------------------
+    # Create temporary RPM download directory
+    # --------------------------------------------------
+
+    - name: Ensure RPM download directory exists
+      ansible.builtin.file:
+        path: /temp
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    # --------------------------------------------------
+    # Download required RPM packages
+    # --------------------------------------------------
+
+    - name: Download QEMU Guest Agent and UEK kernel packages
+      ansible.builtin.get_url:
+        url: "{{ item }}"
+        dest: "/temp/{{ item | basename }}"
+        mode: '0644'
+      loop:
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/kvm/utils/x86_64/getPackage/qemu-guest-agent-7.2.0-43.el9.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-core-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-modules-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-modules-desktop-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-modules-extra-netfilter-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-modules-usb-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+        - https://yum.oracle.com/repo/OracleLinux/OL9/UEKR8/x86_64/getPackage/kernel-uek-modules-wireless-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+
+    # --------------------------------------------------
+    # Install downloaded RPM packages
+    # --------------------------------------------------
+
+    - name: Install QEMU Guest Agent and UEK kernel packages
+      ansible.builtin.dnf:
+        name:
+          - /temp/qemu-guest-agent-7.2.0-43.el9.x86_64.rpm
+          - /temp/kernel-uek-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-core-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-modules-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-modules-desktop-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-modules-extra-netfilter-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-modules-usb-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+          - /temp/kernel-uek-modules-wireless-6.12.0-206.104.4.4.el9uek.x86_64.rpm
+        state: present
+        disable_gpg_check: true
+
+    # --------------------------------------------------
+    # Enable QEMU Guest Agent
+    # --------------------------------------------------
+
+    - name: Enable and start QEMU Guest Agent
+      ansible.builtin.service:
+        name: qemu-guest-agent
+        state: started
+        enabled: true
+
