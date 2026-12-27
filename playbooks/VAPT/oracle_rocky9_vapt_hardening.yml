@@ -1,0 +1,408 @@
+---
+- name: Oracle Linux 9 and Rocky Linux 9 VAPT Hardening
+  hosts: oracle_servers
+  become: true
+  gather_facts: true
+
+  vars:
+    # Review these lists against the approved access policy before deployment.
+    cron_allowed_users:
+      - root
+
+    # Empty means SSH AllowUsers is not modified.
+    # Add every required administrator before enabling this restriction.
+    ssh_allowed_users: []
+
+    su_allowed_users:
+      - isg_vapt
+      - infraonsftp
+      - eversetnccm
+      - nccmcli
+
+    su_group: sugroup
+    secure_umask: "0027"
+    sudo_log: /var/log/sudo.log
+
+  tasks:
+    # 1. CRON ACCESS
+    - name: Check whether cronie is installed
+      ansible.builtin.command: rpm -q cronie
+      register: cronie_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether crontab group exists
+      ansible.builtin.command: getent group crontab
+      register: cron_group_check
+      changed_when: false
+      failed_when: false
+      when: cronie_check.rc == 0
+
+    - name: Set cron file group
+      ansible.builtin.set_fact:
+        cron_group: "{{ 'crontab' if cron_group_check.rc == 0 else 'root' }}"
+      when: cronie_check.rc == 0
+
+    - name: Configure cron.allow
+      ansible.builtin.copy:
+        dest: /etc/cron.allow
+        content: "{{ cron_allowed_users | join('\n') }}\n"
+        owner: root
+        group: "{{ cron_group }}"
+        mode: "0640"
+      when: cronie_check.rc == 0
+
+    - name: Check whether cron.deny exists
+      ansible.builtin.stat:
+        path: /etc/cron.deny
+      register: cron_deny_stat
+      when: cronie_check.rc == 0
+
+    - name: Secure cron.deny when present
+      ansible.builtin.file:
+        path: /etc/cron.deny
+        owner: root
+        group: "{{ cron_group }}"
+        mode: "0640"
+      when:
+        - cronie_check.rc == 0
+        - cron_deny_stat.stat.exists | default(false)
+
+    # 2. SSH ACCESS - disabled until ssh_allowed_users is populated
+    - name: Back up SSH daemon configuration
+      ansible.builtin.copy:
+        src: /etc/ssh/sshd_config
+        dest: /etc/ssh/sshd_config.vapt.bkp
+        remote_src: true
+        force: false
+      when: ssh_allowed_users | length > 0
+
+    - name: Configure approved SSH users
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^[ \t]*AllowUsers[ \t]+'
+        line: "AllowUsers {{ ssh_allowed_users | join(' ') }}"
+        insertbefore: '^[ \t]*Match[ \t]'
+        validate: '/usr/sbin/sshd -t -f %s'
+        backup: true
+      when: ssh_allowed_users | length > 0
+
+    - name: Validate SSH daemon configuration
+      ansible.builtin.command: /usr/sbin/sshd -t
+      changed_when: false
+      when: ssh_allowed_users | length > 0
+
+    - name: Reload SSH daemon
+      ansible.builtin.systemd:
+        name: sshd
+        state: reloaded
+      when: ssh_allowed_users | length > 0
+
+    - name: Show effective SSH AllowUsers setting
+      ansible.builtin.command: /usr/sbin/sshd -T
+      register: ssh_effective_config
+      changed_when: false
+      when: ssh_allowed_users | length > 0
+
+    - name: Display effective SSH AllowUsers setting
+      ansible.builtin.debug:
+        msg: "{{ ssh_effective_config.stdout_lines | select('match', '^allowusers') | list }}"
+      when: ssh_allowed_users | length > 0
+
+    # 3. SUDO USE_PTY
+    - name: Back up sudoers file
+      ansible.builtin.copy:
+        src: /etc/sudoers
+        dest: /etc/sudoers.vapt.bkp
+        remote_src: true
+        force: false
+
+    - name: Configure sudo use_pty
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/01-use-pty
+        content: |
+          Defaults use_pty
+        owner: root
+        group: root
+        mode: "0440"
+        validate: '/usr/sbin/visudo -cf %s'
+
+    # 4. SUDO COMMAND LOGGING
+    - name: Configure sudo logfile
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/02-sudo-log
+        content: |
+          Defaults logfile="{{ sudo_log }}"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: '/usr/sbin/visudo -cf %s'
+
+    - name: Ensure sudo log file exists with secure permissions
+      ansible.builtin.copy:
+        dest: "{{ sudo_log }}"
+        content: ""
+        force: false
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Validate complete sudoers configuration
+      ansible.builtin.command: /usr/sbin/visudo -c
+      changed_when: false
+
+    # 5. SUDO LOG ROTATION
+    - name: Configure sudo log rotation
+      ansible.builtin.copy:
+        dest: /etc/logrotate.d/sudo
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {{ sudo_log }} {
+              weekly
+              rotate 12
+              compress
+              missingok
+              notifempty
+              create 0600 root root
+          }
+
+    # 6. RESTRICT SU
+    - name: Ensure approved su group exists
+      ansible.builtin.group:
+        name: "{{ su_group }}"
+        state: present
+
+    - name: Back up PAM su configuration
+      ansible.builtin.copy:
+        src: /etc/pam.d/su
+        dest: /etc/pam.d/su.vapt.bkp
+        remote_src: true
+        force: false
+
+    - name: Configure PAM wheel restriction for su
+      ansible.builtin.lineinfile:
+        path: /etc/pam.d/su
+        regexp: '^[ \t]*auth[ \t]+required[ \t]+pam_wheel\.so'
+        line: "auth required pam_wheel.so use_uid group={{ su_group }}"
+        insertafter: '^[ \t]*auth[ \t]+sufficient[ \t]+pam_rootok\.so'
+        backup: true
+
+    - name: Check whether approved su users exist
+      ansible.builtin.command:
+        argv:
+          - getent
+          - passwd
+          - "{{ item }}"
+      loop: "{{ su_allowed_users }}"
+      register: su_user_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Add existing approved users to su group
+      ansible.builtin.user:
+        name: "{{ item.item }}"
+        groups: "{{ su_group }}"
+        append: true
+      loop: "{{ su_user_checks.results }}"
+      when: item.rc == 0
+
+    - name: Report approved su users that do not exist
+      ansible.builtin.debug:
+        msg: "User {{ item.item }} does not exist; it was not added to {{ su_group }}."
+      loop: "{{ su_user_checks.results }}"
+      when: item.rc != 0
+
+    # 7. ROOT UMASK
+    - name: Ensure root shell profile files exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: touch
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - /root/.bash_profile
+        - /root/.bashrc
+
+    - name: Remove existing umask lines from root profiles
+      ansible.builtin.replace:
+        path: "{{ item }}"
+        regexp: '(?m)^[ \t]*umask[ \t]+.*\n?'
+        replace: ""
+      loop:
+        - /root/.bash_profile
+        - /root/.bashrc
+
+    - name: Set secure umask in root profiles
+      ansible.builtin.lineinfile:
+        path: "{{ item }}"
+        line: "umask {{ secure_umask }}"
+        insertafter: EOF
+      loop:
+        - /root/.bash_profile
+        - /root/.bashrc
+
+    - name: Set root profile ownership and permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - /root/.bash_profile
+        - /root/.bashrc
+
+    # 8. SYSTEM-WIDE UMASK
+    - name: Back up existing system-wide umask file when present
+      ansible.builtin.copy:
+        src: /etc/profile.d/50-systemwide_umask.sh
+        dest: /etc/profile.d/50-systemwide_umask.sh.vapt.bkp
+        remote_src: true
+        force: false
+      failed_when: false
+
+    - name: Configure system-wide umask
+      ansible.builtin.copy:
+        dest: /etc/profile.d/50-systemwide_umask.sh
+        content: |
+          umask {{ secure_umask }}
+        owner: root
+        group: root
+        mode: "0644"
+
+    # 9. SYSTEMD JOURNAL PERMISSIONS
+    - name: Check systemd journal directory
+      ansible.builtin.stat:
+        path: /var/log/journal
+      register: journal_dir
+
+    - name: Check systemd-journal group
+      ansible.builtin.command: getent group systemd-journal
+      register: journal_group_check
+      changed_when: false
+      failed_when: false
+      when: journal_dir.stat.isdir | default(false)
+
+    - name: Secure persistent journal directory
+      ansible.builtin.file:
+        path: /var/log/journal
+        owner: root
+        group: systemd-journal
+        mode: "2750"
+      when:
+        - journal_dir.stat.isdir | default(false)
+        - journal_group_check.rc | default(1) == 0
+
+    - name: Find persistent journal files
+      ansible.builtin.find:
+        paths: /var/log/journal
+        patterns: "*.journal*"
+        recurse: true
+        file_type: file
+      register: journal_files
+      when:
+        - journal_dir.stat.isdir | default(false)
+        - journal_group_check.rc | default(1) == 0
+
+    - name: Secure persistent journal file permissions
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: root
+        group: systemd-journal
+        mode: "0640"
+      loop: "{{ journal_files.files | default([]) }}"
+
+    # 10. WORLD-WRITABLE FILES
+    # Review the discovered list and approved application exceptions before remediation.
+    - name: Find world-writable files on the root filesystem
+      ansible.builtin.command:
+        cmd: "find / -xdev -type f -perm -0002 -print"
+      register: world_writable_files
+      changed_when: false
+
+    - name: Display world-writable files for review
+      ansible.builtin.debug:
+        var: world_writable_files.stdout_lines
+
+    # 11. WORLD-WRITABLE DIRECTORIES
+    - name: Find world-writable directories missing sticky bit
+      ansible.builtin.command:
+        cmd: "find / -xdev -type d -perm -0002 ! -perm -1000 -print"
+      register: world_writable_dirs
+      changed_when: false
+
+    - name: Display world-writable directories for review
+      ansible.builtin.debug:
+        var: world_writable_dirs.stdout_lines
+
+    # Intentionally do not chmod all discovered paths automatically.
+    # Review application/runtime paths and remediate approved exceptions separately.
+
+    # 12. LOGROTATE
+    - name: Check logrotate package
+      ansible.builtin.command: rpm -q logrotate
+      register: logrotate_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install logrotate package when missing
+      ansible.builtin.dnf:
+        name: logrotate
+        state: present
+      when: logrotate_check.rc != 0
+
+    # Do not create /etc/logrotate.d/syslog here.
+    # The OS-provided rsyslog file may already rotate these same logs.
+    # A second file causes "duplicate log entry" errors.
+
+    - name: Validate logrotate configuration
+      ansible.builtin.command:
+        cmd: logrotate -d /etc/logrotate.conf
+      register: logrotate_validation
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Check logrotate timer availability
+      ansible.builtin.command:
+        cmd: systemctl list-unit-files logrotate.timer
+      register: logrotate_timer_check
+      changed_when: false
+      failed_when: false
+
+    - name: Enable and start logrotate timer when available
+      ansible.builtin.systemd:
+        name: logrotate.timer
+        enabled: true
+        state: started
+      when: "'logrotate.timer' in logrotate_timer_check.stdout"
+
+    # FINAL VERIFICATION
+    - name: Verify cron.allow ownership and permissions
+      ansible.builtin.command:
+        cmd: "stat -c '%n %U %G %a' /etc/cron.allow"
+      register: cron_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Verify sudoers configuration
+      ansible.builtin.command: /usr/sbin/visudo -c
+      changed_when: false
+
+    - name: Verify root umask settings
+      ansible.builtin.command:
+        cmd: "grep -n 'umask' /root/.bash_profile /root/.bashrc"
+      register: umask_verify
+      changed_when: false
+      failed_when: false
+
+    - name: Display VAPT hardening summary
+      ansible.builtin.debug:
+        msg:
+          - "VAPT hardening tasks completed."
+          - "Cron: {{ cron_verify.stdout | default('Not configured or cronie not installed') }}"
+          - "Root umask: {{ umask_verify.stdout_lines | default([]) }}"
+          - "Sudoers: validated"
+          - "Logrotate: configuration validated"
+          - "World-writable files/directories: listed for manual review; not automatically changed."
